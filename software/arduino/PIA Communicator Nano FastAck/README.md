@@ -13,6 +13,15 @@ This variant:
 3. RDA is pulsed low for 2 µs and back high straight away, so the ack happens microseconds after the character was written.
 4. If DA sits high for 50 ms with no edge seen (for example a character written before the Nano finished booting), it is serviced once anyway.
 
+## v2: diagnostics and DA latch
+
+FastAck alone cut drops from ~1 in 2000 to ~1 in 3700 (29,808 chars tested) and raised output from ~80 to ~8100 chars/s. The remaining drops are single missing characters mid-line, which means the 6502 saw PB7 low before the Nano acked. Suspect: the busy level on PB7 is only charge on C12.
+
+- `DIAG 1` (default): press **Ctrl-T** in the terminal to print and reset counters (`edges`, `chars`, `multi`, `fallback`, `early`, `maxlat`). Ctrl-T is not passed to the 6502. `early` > 0 means PB7 was already low before the ack (the C12 theory). Note the AVR reads "high" above ~3 V while the 6821 reads "high" above 2.0 V, so a slow droop may cause drops before `early` counts it.
+- `DA_LATCH 1`: the interrupt drives D3 high, so PB7 is held busy by the Nano, not by C12. After the ack, D3 drives PB7 low for ~1 µs, then goes back to input to catch the next write. If drops go to zero with `DA_LATCH 1`, C12 is confirmed as the cause and this is a firmware-only fix. Build with `-DDA_LATCH=1` (arduino-cli `--build-property build.extra_flags=-DDA_LATCH=1`) or edit the define.
+
+Test plan: run the dump test with `DA_LATCH 0` and press Ctrl-T at the end, then again with `DA_LATCH 1`.
+
 ## Test
 
 1. Flash it (below), then run the same test that showed drops (memory dump or LIST of a long program) a few times.
