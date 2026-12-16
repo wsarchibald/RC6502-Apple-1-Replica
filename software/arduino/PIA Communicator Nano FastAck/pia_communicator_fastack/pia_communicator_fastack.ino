@@ -15,6 +15,24 @@
  *           buffer is full = real back-pressure), then pulses RDA low/high
  *           straight away (a few microseconds). No delay(12).
  *
+ * v2 additions (2026-12-17), after FastAck alone cut drops only from
+ * ~1/2000 to ~1/3700:
+ *
+ *   DA_LATCH 1: on the DA rising edge the ISR drives D3 HIGH itself, so PB7
+ *           reads "busy" from a DC source instead of charge on C12. At the
+ *           ack, D3 is driven LOW (ready), RDA is pulsed, then D3 goes back
+ *           to input to catch the next write. Tests whether C12 losing the
+ *           busy level early is the cause.
+ *   DIAG 1: counts handshake events. Press Ctrl-T (STATS_KEY) in the
+ *           terminal to print and reset them. Ctrl-T is not sent to the 6502.
+ *             edges     DA rising edges seen by the interrupt
+ *             chars     characters read and acked
+ *             multi     more than one edge before a char was serviced
+ *             fallback  chars serviced by the 50 ms no-edge fallback
+ *             early     PB7 (D3) already low just before our ack
+ *                       (DA_LATCH 0 only: D3 is driven in latch mode)
+ *             maxlat    longest edge-to-ack time, microseconds
+ *
  * Purpose: confirm whether the ~1 in 2000 dropped characters come from the
  * stock delay(12) handshake. Flash this, run the same dump/LIST test. If the
  * drops are gone, the cause is confirmed. Go back to the stock sketch at any
@@ -48,11 +66,44 @@
 #define RDA_PULSE_US 2        /* RDA low time before the rising (ack) edge */
 #define DA_FALLBACK_MS 50     /* service DA if high this long with no edge */
 
-volatile bool da_edge = false;   /* set by the DA (INT1) interrupt */
+#ifndef DA_LATCH               /* can be set with -DDA_LATCH=1 */
+#define DA_LATCH 0            /* 1 = Nano holds PB7 high until it acks */
+#endif
+#define DA_RELEASE_US 1       /* latch mode: D3 held low this long after ack.
+                                 Keep < 3 us: the 6502 can write the next
+                                 char ~6 us after it sees PB7 low, and that
+                                 edge is only seen once D3 is an input */
+#ifndef DIAG
+#define DIAG 1                /* 1 = count handshake events (Ctrl-T prints) */
+#endif
+#define STATS_KEY 0x14        /* Ctrl-T: print + reset counters, not sent */
+
+/* D3 = AVR PD3 (INT1). Direct port access so the ISR is fast. */
+#define DA_BIT _BV(PD3)
+
+volatile bool da_edge = false;           /* set by the DA (INT1) interrupt */
+volatile unsigned long da_edge_us = 0;   /* time of the latest edge */
+volatile unsigned int da_edge_count = 0; /* edges since last service */
+
+/* Diagnostic counters (DIAG 1) */
+unsigned long stat_edges = 0, stat_chars = 0, stat_multi = 0;
+unsigned long stat_fallback = 0, stat_early = 0, stat_maxlat = 0;
 
 /* INT1 on D3: the 6502 wrote a character (PB7 / DA went high) */
 void da_isr() {
+#if DA_LATCH
+  PORTD |= DA_BIT;    /* output latch high first ...            */
+  DDRD  |= DA_BIT;    /* ... then drive: PB7 held busy by D3    */
+#endif
   da_edge = true;
+  da_edge_us = micros();
+  da_edge_count++;
+}
+
+/* Latch mode: release D3 back to a plain input (no pull-up) */
+void da_release() {
+  DDRD  &= ~DA_BIT;
+  PORTD &= ~DA_BIT;
 }
 
 MCP23S17 bridge(&SPI, IO_SS, 0);
@@ -125,6 +176,10 @@ void print_hex(byte value, bool newline) {
 void serial_receive() {
   if (Serial.available() > 0) {
     int c = Serial.read();
+    if (DIAG && c == STATS_KEY) {
+      print_stats();
+      return;
+    }
     debug_value("PIA RX", c, 10);
     pia_send(c);
   }
@@ -197,9 +252,15 @@ void serial_transmit() {
   da_was_high = da_high;
 
   bool new_char = false;
+  bool by_fallback = false;
+  unsigned int edges;
+  unsigned long edge_us;
   noInterrupts();
+  edges = da_edge_count;
+  edge_us = da_edge_us;
   if (da_edge) {
     da_edge = false;
+    da_edge_count = 0;
     new_char = true;
   }
   interrupts();
@@ -209,6 +270,7 @@ void serial_transmit() {
   if (!new_char && da_high && !fallback_used &&
       now - da_high_since >= DA_FALLBACK_MS) {
     new_char = true;
+    by_fallback = true;
     fallback_used = true;
   }
 
@@ -218,10 +280,48 @@ void serial_transmit() {
   debug_value("PIA TX", c, 10);
   send_ascii(c);                  /* blocks only if Serial TX buffer full */
 
+  /* Diagnostics: was PB7 already low (6502 told "ready") before our ack? */
+  bool early = !DA_LATCH && digitalRead(VIDEO_DA) == LOW;
+
   /* Ack now: RDA rising edge -> CB1 -> CB2 high -> DA (PB7) low */
   digitalWrite(VIDEO_RDA, LOW);
   delayMicroseconds(RDA_PULSE_US);
   digitalWrite(VIDEO_RDA, HIGH);
+
+#if DA_LATCH
+  /* Only AFTER the ack (CB2 is high again) tell the 6502 "ready" by driving
+     PB7 low. Doing it before the ack could let the 6502 write the next
+     char while CB2 is still low, and that write would produce no edge.
+     Hold low ~1 us (sets C12 to 0 V across), then let go of D3 before the
+     6502 can write again. */
+  PORTD &= ~DA_BIT;
+  delayMicroseconds(DA_RELEASE_US);
+  da_release();
+#endif
+
+  if (DIAG) {
+    unsigned long lat = micros() - edge_us;
+    stat_chars++;
+    stat_edges += edges;
+    if (edges > 1) stat_multi++;
+    if (by_fallback) stat_fallback++;
+    else if (lat > stat_maxlat) stat_maxlat = lat;
+    if (early) stat_early++;
+  }
+}
+
+void print_stats() {
+  Serial.println();
+  Serial.print(F("[FastAck DA_LATCH=")); Serial.print(DA_LATCH);
+  Serial.print(F(" edges="));    Serial.print(stat_edges);
+  Serial.print(F(" chars="));    Serial.print(stat_chars);
+  Serial.print(F(" multi="));    Serial.print(stat_multi);
+  Serial.print(F(" fallback=")); Serial.print(stat_fallback);
+  Serial.print(F(" early="));    Serial.print(stat_early);
+  Serial.print(F(" maxlat="));   Serial.print(stat_maxlat);
+  Serial.println(F("us]"));
+  stat_edges = stat_chars = stat_multi = 0;
+  stat_fallback = stat_early = stat_maxlat = 0;
 }
 
 void send_ascii(char c) {
